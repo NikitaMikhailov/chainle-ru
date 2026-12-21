@@ -28,6 +28,43 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
-            sudo git -C /var/www/chainle.ru pull origin main
-            cd /var/www/chainle.ru && docker compose up --build -d
-            docker image prune -f
+            set -eu
+            cd /var/www/chainle.ru
+            expected='${{ github.sha }}'
+            compose=docker-compose.yml
+
+            sudo git fetch origin main
+            test "$(sudo git rev-parse origin/main)" = "$expected"
+            sudo git merge-base --is-ancestor HEAD "$expected"
+            sudo git diff --cached --quiet
+
+            backup=
+            if ! sudo git diff --quiet -- "$compose"; then
+              test -f "$compose"
+              test ! -L "$compose"
+              backup=$(mktemp -d)
+              sudo cp -a -- "$compose" "$backup/$compose"
+              sudo cmp -s -- "$compose" "$backup/$compose"
+              restore_compose() {
+                sudo cp -a -- "$backup/$compose" "$compose" &&
+                  sudo cmp -s -- "$backup/$compose" "$compose"
+              }
+              trap 'rc=$?; trap - EXIT; restore_compose || rc=1; echo "Compose backup retained at $backup"; exit "$rc"' EXIT
+              trap 'exit 1' HUP INT TERM
+              sudo git restore --worktree -- "$compose"
+            fi
+
+            sudo git merge --ff-only "$expected"
+            test "$(sudo git rev-parse HEAD)" = "$expected"
+            if [ -n "$backup" ]; then
+              restore_compose
+              trap - EXIT HUP INT TERM
+              echo "Preserved server docker-compose.yml byte for byte"
+            fi
+
+            docker compose config --quiet
+            docker compose up --build -d
+            if [ -n "$backup" ]; then
+              sudo rm -- "$backup/$compose"
+              rmdir -- "$backup"
+            fi
